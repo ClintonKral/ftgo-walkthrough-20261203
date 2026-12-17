@@ -2,7 +2,7 @@ name: Holonic pull request analysis
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
 
 permissions: {}
 
@@ -12,6 +12,7 @@ jobs:
       github.repository_id == '1482601165' &&
       github.base_ref == github.event.repository.default_branch &&
       !github.event.pull_request.draft &&
+      (github.event.action != 'edited' || github.event.changes.body != null) &&
       github.event.pull_request.head.repo.id == github.event.repository.id &&
       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
     runs-on: ubuntu-latest
@@ -23,6 +24,7 @@ jobs:
       check: ${{ steps.analysis.outputs.check }}
       verdict: ${{ steps.analysis.outputs.verdict }}
       reason: ${{ steps.analysis.outputs.reason }}
+      report: ${{ steps.analysis.outputs.report }}
     steps:
       # Run only the trusted base workflow. PR code is never checked out or executed.
       - id: analysis
@@ -30,6 +32,7 @@ jobs:
         shell: bash
         env:
           PLATFORM: "https://u139znjzjk.execute-api.us-east-1.amazonaws.com"
+          STUDIO_ORIGIN: "https://staging.gov.holonic.com"
           PROJECT: "clintonkral.ftgo-walkthrough-20261203"
           API_KEY: ${{ secrets.HOLONIC_CONNECTED_API_KEY }}
           GH_TOKEN: ${{ github.token }}
@@ -43,8 +46,13 @@ jobs:
           verdict=inconclusive
           reason=github
           check=
+          report=
           finish() {
             printf 'verdict=%s\nreason=%s\ncheck=%s\n' "$verdict" "$reason" "$check" >> "$GITHUB_OUTPUT"
+            if [[ -n "$report" ]]; then
+              delimiter="HOLONIC_REPORT_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}_${RANDOM}_${RANDOM}"
+              { printf 'report<<%s\n' "$delimiter"; printf '%s\n' "$report"; printf '%s\n' "$delimiter"; } >> "$GITHUB_OUTPUT"
+            fi
             if [[ -n "$result_file" ]]; then rm -f "$result_file"; fi
           }
           trap finish EXIT
@@ -53,7 +61,10 @@ jobs:
           test -n "$API_KEY"
           reason=github
           [[ "$PR" =~ ^[0-9]+$ && "$BASE" =~ ^[0-9a-f]{40}$ && "$HEAD" =~ ^[0-9a-f]{40}$ ]]
-          current=$(gh api "repos/$REPO/pulls/$PR" --jq '[.state,.base.sha,.head.sha] | @tsv')
+          pull_request=$(gh api "repos/$REPO/pulls/$PR")
+          current=$(jq -er '[.state,.base.sha,.head.sha] | @tsv' <<< "$pull_request")
+          description=$(jq -c '(.body // "" | gsub("^\\s+|\\s+$"; "")) |
+            if length == 0 then null else {text:.[0:8192],truncated:(length>8192)} end' <<< "$pull_request")
           [[ "$current" == "$(printf 'open\t%s\t%s' "$BASE" "$HEAD")" ]]
           merge_base=$(gh api "repos/$REPO/compare/$BASE...$HEAD" --jq .merge_base_commit.sha)
           [[ "$merge_base" =~ ^[0-9a-f]{40}$ ]]
@@ -78,10 +89,11 @@ jobs:
           revision=$(jq -er 'select(.ok and .record_version == "2") | .revision | select(type == "string" and length > 0)' "$result_file")
           key=$(printf '%s\0' "$REPO" "$PR" "$BASE" "$HEAD" "$merge_base" "$revision" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" | sha256sum)
           payload=$(jq -n --arg rev "$revision" --arg head "$HEAD" --arg base "$BASE" \
-            --arg merge "$merge_base" --arg key "${key%% *}" \
+            --arg merge "$merge_base" --arg key "${key%% *}" --argjson description "$description" \
             '{spec_revision:$rev,commit:$head,reason:"Review the pull request against the approved baseline.",
               intended_delta:"Assess the pull request changes.",idempotency_key:("github-pr-"+$key),
-              pr_range:{target:$base,merge_base:$merge}}')
+              pr_range:{target:$base,merge_base:$merge}}
+              + (if $description == null then {} else {pr_description:$description} end)')
           reason=submission
           request -H 'Content-Type: application/json' --data-binary "$payload" "$api/checks?record_version=2"
           candidate=$(jq -er 'select(.ok) | .result.id | select(test("^check:[0-9a-f]{64}$"))' "$result_file")
@@ -98,18 +110,68 @@ jobs:
                 verdict=$(jq -r '
                   if .verdict == "violated" then "violated"
                   elif ((.answers // {}) | length) == 0 then "no_rules_evaluated"
+                  elif .outcome_reason == "changed_code_coverage_incomplete" then "partial_coverage"
                   elif .verdict == "satisfied" and
                     ([.scope[]? | select(.=="unresolved" or .=="not_checked" or .=="skipped_disabled_language" or .=="unverified_dependency")] | length == 0)
                   then "satisfied" else "inconclusive" end' <<< "$job")
                 check=$candidate
                 reason=coverage
-                printf 'Holonic PR analysis: **%s**\n' "$verdict" >> "$GITHUB_STEP_SUMMARY"
+                report=$(jq -r --arg verdict "$verdict" --arg repo "$REPO" --arg head "$HEAD" --arg baseline "$revision" --arg studio "$STUDIO_ORIGIN" --arg project "$PROJECT" --arg check "$candidate" '
+                  def safe($n): tostring | gsub("`";"ˋ") | gsub("@";"@​") | gsub("[\\r\\n\\t]+";" ") as $s | $s[0:$n] + (if ($s|length)>$n then "…" else "" end);
+                  def safe: safe(150);
+                  def code($n): "`" + safe($n) + "`";
+                  def code: code(150);
+                  def num: if type=="number" and .>=0 and .<=1000000000 then floor|tostring else "0" end;
+                  . as $r |
+                  ([($r.answers // {} | to_entries[]? | select(.value.verdict=="violated"))] | length) as $broken |
+                  ([($r.answers // {} | to_entries[]?)] | length) as $checked |
+                  (($r.coverage.covered_files // 0)|num) as $covered |
+                  (($r.coverage.files // 0)|num) as $files |
+                  (($r.coverage.covered_bytes // 0)|num) as $covered_bytes |
+                  (($r.coverage.changed_bytes // 0)|num) as $changed_bytes |
+                  (if $files=="0" then "Coverage unavailable" elif $covered==$files and $covered_bytes==$changed_bytes then "All changed code checked ("+$covered+"/"+$files+" files)" else $covered+"/"+$files+" files and "+$covered_bytes+"/"+$changed_bytes+" changed bytes checked" end) as $coverage |
+                  ("Holonic PR analysis: **" + (if $verdict=="violated" then "Violation found" elif $verdict=="satisfied" then "Satisfied" elif $verdict=="no_rules_evaluated" then "No rules evaluated" elif $verdict=="partial_coverage" then "No violations in evaluated rules. Edits outside verified coverage" else "Inconclusive" end) + "**" + (if $verdict=="no_rules_evaluated" then "" else " — " + ($broken|tostring) + " of " + ($checked|tostring) + " rules broken" end) + "; " + $coverage + ".\n") as $headline |
+                  ([($r.findings // [] | sort_by(if .kind=="violation" then 0 else 1 end)) | to_entries[] | .key as $i | .value as $f |
+                    (if (($f.source.path // "")|length)<=300 and (($f.source.path // "")|test("^[A-Za-z0-9._/-]+$")) and (($f.source.path|split("/"))|all(. != ".." and . != "")) and
+                       (($f.source.lines|type)=="array") and (($f.source.lines|length)==2) and
+                       (($f.source.lines[0]|type)=="number") and (($f.source.lines[1]|type)=="number") and
+                       ($f.source.lines[0]==($f.source.lines[0]|floor)) and ($f.source.lines[1]==($f.source.lines[1]|floor)) and
+                       ($f.source.lines[0]>=1) and ($f.source.lines[1]>=$f.source.lines[0]) and ($f.source.lines[1]<=10000000)
+                     then "["+($f.source.path|safe)+":"+($f.source.lines[0]|tostring)+"-"+($f.source.lines[1]|tostring)+"](https://github.com/"+$repo+"/blob/"+$head+"/"+$f.source.path+"#L"+($f.source.lines[0]|tostring)+"-L"+($f.source.lines[1]|tostring)+")"
+                     else "Location unavailable" end) as $location |
+                    "\n### " + (($f.message // $f.spec // "Finding")|code(300)) + "\n\n" + $location +
+                    " · confidence " + (if ($r.answers[$f.spec].probability|type)=="number" and $r.answers[$f.spec].probability>=0 and $r.answers[$f.spec].probability<=1 then ($r.answers[$f.spec].probability|tostring) else "unavailable" end) +
+                    "\n\n" + (($r.answers[$f.spec].reason // $f.message // "No reason provided")|code(600))
+                  ] | .[:5]) as $blocks |
+                  (if (($r.findings // [])|length)>5 then "\n\n"+((($r.findings|length)-5)|tostring)+" more findings are available in Studio." else "" end) as $more |
+                  ([($r.scope // {} | to_entries[] | select(.value=="unresolved" or .value=="not_checked" or .value=="skipped_disabled_language" or .value=="unverified_dependency") | "- "+(.key|code)+": "+(.value|code))][:8] | join("\n")) as $unreached |
+                  ("\n\n<details>\n<summary>Coverage and supporting evidence</summary>\n\n"+
+                   "Coverage: "+(($r.coverage.covered_files//0)|num)+"/"+(($r.coverage.files//0)|num)+" files, "+(($r.coverage.covered_bytes//0)|num)+"/"+(($r.coverage.changed_bytes//0)|num)+" changed bytes.\n"+
+                   "Uncovered files: "+(if (($r.coverage.uncovered_files//[])|length)==0 then "none" else (($r.coverage.uncovered_files[:5]|map(code)|join(", "))) end)+". Uncompared files: "+(if (($r.coverage.uncompared_files//[])|length)==0 then "none" else (($r.coverage.uncompared_files[:5]|map(code)|join(", "))) end)+".\n"+
+                   "Advisory follow-up: "+(if $r.advisory_review.follow_up.status=="unverified" then (($r.advisory_review.follow_up.query//"follow-up")|code)+" on "+(($r.advisory_review.follow_up.declaration//"declaration")|code)+" is unverified." else "none unverified." end)+"\n"+
+                   "Graph evidence: "+(($r.graph_evidence.status//"unknown")|code)+" — "+(($r.graph_evidence.reason//"No reason given")|code)+"\n\n</details>") as $evidence |
+                  $headline + (if ($blocks|length)>0 then ($blocks|join("\n")) else "\nRules checked: "+($checked|tostring)+"." end) + $more +
+                  (if $unreached!="" then "\n\n### Rules not reached\n\n"+$unreached else "" end) + $evidence +
+                  "\n\nHead: `"+$head+"` · Approved baseline: `"+($baseline|safe)+"`\n\n[Open analysis in Studio]("+$studio+"/studio/p/"+$project+"/checks/check%3A"+($check|sub("^check:";""))+")"
+                  | .[0:12000]
+                ' <<< "$job") || report=""
+                if [[ -z "$report" ]]; then
+                  case "$verdict" in
+                    violated) label="Violation found" ;; satisfied) label="Satisfied" ;;
+                    no_rules_evaluated) label="No rules evaluated" ;;
+                    partial_coverage) label="No violations in evaluated rules. Edits outside verified coverage" ;;
+                    *) label="Inconclusive" ;;
+                  esac
+                  report=$(printf 'Holonic PR analysis: **%s**\n\n[Open analysis in Studio](%s/studio/p/%s/checks/check%%3A%s)' "$label" "$STUDIO_ORIGIN" "$PROJECT" "${candidate#check:}")
+                fi
+                printf '%s\n' "$report" >> "$GITHUB_STEP_SUMMARY"
                 [[ "$verdict" == satisfied ]]
                 exit
                 ;;
               failed|stale)
                 check=$candidate
                 reason=failed
+                report=$(printf 'Holonic PR analysis: **Inconclusive**\n\nHead: `%s` · Approved baseline: `%s`\n\n[Open analysis in Studio](%s/studio/p/%s/checks/check%%3A%s)' "$HEAD" "$revision" "$STUDIO_ORIGIN" "$PROJECT" "${candidate#check:}")
                 exit 1
                 ;;
               queued|running) sleep 10 ;;
@@ -145,6 +207,7 @@ jobs:
           CHECK: ${{ needs.review.outputs.check }}
           VERDICT: ${{ needs.review.outputs.verdict }}
           REASON: ${{ needs.review.outputs.reason }}
+          REPORT: ${{ needs.review.outputs.report }}
           STUDIO: "https://staging.gov.holonic.com"
           PROJECT: "clintonkral.ftgo-walkthrough-20261203"
         run: |
@@ -156,10 +219,14 @@ jobs:
             violated) label="Violation found" ;;
             satisfied) label="Satisfied" ;;
             no_rules_evaluated) label="No rules evaluated" ;;
+            partial_coverage) label="No violations in evaluated rules. Edits outside verified coverage" ;;
             *) label="Inconclusive" ;;
           esac
           if [[ "$CHECK" =~ ^check:[0-9a-f]{64}$ ]]; then
-            detail="[Open analysis in Studio]($STUDIO/studio/p/$PROJECT/checks/check%3A${CHECK#check:})"
+            detail="$REPORT"
+            if [[ -z "$detail" ]]; then
+              detail=$(printf 'Holonic PR analysis: **%s**\n\n[Open analysis in Studio](%s/studio/p/%s/checks/check%%3A%s)' "$label" "$STUDIO" "$PROJECT" "${CHECK#check:}")
+            fi
           else
             label="Inconclusive"
             case "$REASON" in
@@ -174,9 +241,10 @@ jobs:
               timeout) detail="The analysis did not finish within the workflow time limit." ;;
               *) detail="The workflow ended before it could produce an analysis result." ;;
             esac
+            detail=$(printf 'Holonic PR analysis: **%s**\n\n%s' "$label" "$detail")
           fi
           marker="<!-- holonic-connected-review $GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT -->"
-          body=$(printf '%s\nHolonic PR analysis: **%s**\n\n%s' "$marker" "$label" "$detail")
+          body=$(printf '%s\n%s' "$marker" "$detail")
           comments="repos/$REPO/issues/$PR/comments"
           found=$(gh api --paginate "$comments?per_page=100" --jq \
             ".[] | select(.user.login == \"github-actions[bot]\" and (.body|startswith(\"$marker\"))) | .id")
