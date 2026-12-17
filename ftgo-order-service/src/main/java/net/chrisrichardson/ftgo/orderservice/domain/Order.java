@@ -86,6 +86,9 @@ public class Order {
 
   public List<OrderDomainEvent> cancel() {
     switch (state) {
+      case APPROVAL_PENDING:
+        this.state = OrderState.CANCELLED;
+        return emptyList();
       case APPROVED:
         this.state = OrderState.CANCEL_PENDING;
         return emptyList();
